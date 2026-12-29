@@ -25,6 +25,7 @@ interface StreamEvent {
     created_at: string;
   };
   event: {
+    id?: string; // stream.online のみ（配信ID）
     broadcaster_user_id: string;
     broadcaster_user_login: string;
     broadcaster_user_name: string;
@@ -113,106 +114,22 @@ export class TwitchController {
         }
 
         if (streamPayload.subscription.type === "stream.online") {
-          // ストリーム情報を取得
-          const streamInfo = await TwitchService.getStreamInfo(env, broadcasterId);
-          if (!streamInfo) {
-            console.log(`No stream info found for broadcaster ${broadcasterId}`);
-            return c.json({ message: "No stream info found" }, 200);
-          }
-
           // すでに配信中なら通知しない
           const isActive = await ActiveStreamRepository.isActive(kv, broadcasterId);
           if (isActive) {
-            console.log(`Already notified for stream ${streamInfo.id}`);
+            console.log(`Already notified for broadcaster ${broadcasterId}`);
             return c.json({ message: "Already notified" }, 200);
           }
+
           // 配信中として記録
-          await ActiveStreamRepository.setActive(kv, broadcasterId, streamInfo.id);
+          // (待機後に書くと、待機中の stream.offline より後になりフラグが残る)
+          const streamId = streamPayload.event.id!;
+          await ActiveStreamRepository.setActive(kv, broadcasterId, streamId);
 
-          // Xへのポスト（ターゲットユーザーのみ）
-          if (broadcasterId === env.X_TARGET_TWITCH_ID) {
-            const isXPosted = await XPostHistoryRepository.isPosted(kv, streamInfo.id);
-            if (!isXPosted) {
-              // 非同期で実行（Discord通知を優先）
-              (async () => {
-                const success = await XService.postStreamTweet(env, streamInfo.title, streamUrl, streamInfo.game_name);
-                if (success) {
-                  await XPostHistoryRepository.setPosted(kv, streamInfo.id);
-                }
-              })();
-            } else {
-              console.log(`Already posted to X for stream ${streamInfo.id}`);
-            }
-          }
-
-          // TwitchユーザーIDに紐づくDiscordユーザー情報を取得
-          // (broadcasterIdはギルドごとに変わらないため、ループの外で1回だけ取得する)
-          const userPromise = userRepository.getByTwitchId(kv, broadcasterId);
-
-          // 各ギルドに通知を送信
-          const notificationPromises = guildIds.map(async (guildId) => {
-            try {
-              // ギルドの通知設定を取得
-              const guildSettings = await GuildRepository.getGuildSettings(kv, guildId);
-              if (!guildSettings || !guildSettings.channel_id) {
-                console.log(`No notification settings found for guild ${guildId}`);
-                return;
-              }
-
-              // 捜査用ログ：誰のどのチャンネルに送ろうとしているか
-              await DiscordService.logInvestigativeInfo(env, guildId, guildSettings.channel_id);
-
-              // ギルドが許可されているかチェック
-              if (!DiscordService.isAllowedGuild(env, guildId)) {
-                console.warn(`Unauthorized notification attempted for guild ${guildId}`);
-                await DiscordService.sendMessage(
-                  env,
-                  guildSettings.channel_id,
-                  "不正利用を検知しました。ご自身でデプロイして運用してください。\nおめえに使わせるBotはねぇ！！"
-                );
-                return;
-              }
-
-              // ルールに基づいて通知を送信するか判断
-              if (!matchesNotificationRules(streamInfo.title, guildSettings.rules)) {
-                console.log(`Stream title does not match rules for guild ${guildId}`);
-                return;
-              }
-
-              // embedメッセージを作成
-              const embed = buildStreamEmbed(streamInfo, streamUrl);
-
-              const user = await userPromise;
-              if (!user) {
-                console.log(`No Discord user found for Twitch user ${broadcasterId}`);
-                return;
-              }
-
-              // Discord通知を送信（メンション付き）
-              const messageId = await DiscordService.sendEmbedMessage(
-                env,
-                guildSettings.channel_id,
-                `🔴 <@${user.discordUserId}> が配信を開始しました！`,
-                embed
-              );
-
-              // 通知メッセージの情報を保存
-              await NotificationRepository.saveNotification(
-                kv,
-                broadcasterId,
-                guildId,
-                messageId,
-                guildSettings.channel_id
-              );
-
-              console.log(`Notification sent to guild ${guildId}`);
-            } catch (error) {
-              console.error(`Error processing notification for guild ${guildId}:`, error);
-            }
-          });
-
-          // すべての通知の完了を待つ
-          await Promise.all(notificationPromises);
+          // Twitchには先に応答し、通知はバックグラウンドで行う
+          c.executionCtx.waitUntil(
+            TwitchController.notifyStreamOnline(env, broadcasterId, streamId, streamUrl, guildIds)
+          );
         } else if (streamPayload.subscription.type === "stream.offline") {
           // 配信中フラグを無条件で削除（offlineイベント時はstreamInfoがnullになるため）
           await ActiveStreamRepository.deleteActive(kv, broadcasterId);
@@ -256,6 +173,121 @@ export class TwitchController {
         error: "Internal server error",
         details: error instanceof Error ? error.message : "Unknown error",
       }, 500);
+    }
+  }
+
+  /**
+   * 配信開始をXとDiscordに通知する（レスポンス返却後に実行）
+   */
+  private static async notifyStreamOnline(
+    env: Env,
+    broadcasterId: string,
+    streamId: string,
+    streamUrl: string,
+    guildIds: string[]
+  ) {
+    const kv = env.KV;
+    try {
+      const streamInfo =
+        (await TwitchService.getStreamInfoWithRetry(env, broadcasterId)) ??
+        (await TwitchService.getChannelInfo(env, broadcasterId));
+      if (!streamInfo) {
+        console.error(`No stream or channel info found for broadcaster ${broadcasterId}`);
+        return;
+      }
+
+      // 待機中に配信が再開されていたら、新しい配信の処理に任せる
+      // (null は KV の反映遅れでも起こり得るので、スキップしない)
+      const activeStreamId = await ActiveStreamRepository.getStreamId(kv, broadcasterId);
+      if (activeStreamId && activeStreamId !== streamId) {
+        console.log(`Stream ${streamId} was replaced by ${activeStreamId}, skipping`);
+        return;
+      }
+
+      // Xへのポスト（ターゲットユーザーのみ）
+      const postToX = async () => {
+        if (broadcasterId !== env.X_TARGET_TWITCH_ID) return;
+
+        if (await XPostHistoryRepository.isPosted(kv, streamId)) {
+          console.log(`Already posted to X for stream ${streamId}`);
+          return;
+        }
+
+        const success = await XService.postStreamTweet(env, streamInfo.title, streamUrl, streamInfo.game_name);
+        if (success) {
+          await XPostHistoryRepository.setPosted(kv, streamId);
+        }
+      };
+
+      // TwitchユーザーIDに紐づくDiscordユーザー情報を取得
+      // (broadcasterIdはギルドごとに変わらないため、ループの外で1回だけ取得する)
+      const userPromise = userRepository.getByTwitchId(kv, broadcasterId);
+
+      // 各ギルドに通知を送信
+      const notificationPromises = guildIds.map(async (guildId) => {
+        try {
+          // ギルドの通知設定を取得
+          const guildSettings = await GuildRepository.getGuildSettings(kv, guildId);
+          if (!guildSettings || !guildSettings.channel_id) {
+            console.log(`No notification settings found for guild ${guildId}`);
+            return;
+          }
+
+          // 捜査用ログ：誰のどのチャンネルに送ろうとしているか
+          await DiscordService.logInvestigativeInfo(env, guildId, guildSettings.channel_id);
+
+          // ギルドが許可されているかチェック
+          if (!DiscordService.isAllowedGuild(env, guildId)) {
+            console.warn(`Unauthorized notification attempted for guild ${guildId}`);
+            await DiscordService.sendMessage(
+              env,
+              guildSettings.channel_id,
+              "不正利用を検知しました。ご自身でデプロイして運用してください。\nおめえに使わせるBotはねぇ！！"
+            );
+            return;
+          }
+
+          // ルールに基づいて通知を送信するか判断
+          if (!matchesNotificationRules(streamInfo.title, guildSettings.rules)) {
+            console.log(`Stream title does not match rules for guild ${guildId}`);
+            return;
+          }
+
+          // embedメッセージを作成
+          const embed = buildStreamEmbed(streamInfo, streamUrl);
+
+          const user = await userPromise;
+          if (!user) {
+            console.log(`No Discord user found for Twitch user ${broadcasterId}`);
+            return;
+          }
+
+          // Discord通知を送信（メンション付き）
+          const messageId = await DiscordService.sendEmbedMessage(
+            env,
+            guildSettings.channel_id,
+            `🔴 <@${user.discordUserId}> が配信を開始しました！`,
+            embed
+          );
+
+          // 通知メッセージの情報を保存
+          await NotificationRepository.saveNotification(
+            kv,
+            broadcasterId,
+            guildId,
+            messageId,
+            guildSettings.channel_id
+          );
+
+          console.log(`Notification sent to guild ${guildId}`);
+        } catch (error) {
+          console.error(`Error processing notification for guild ${guildId}:`, error);
+        }
+      });
+
+      await Promise.all([postToX(), ...notificationPromises]);
+    } catch (error) {
+      console.error(`Error notifying stream online for broadcaster ${broadcasterId}:`, error);
     }
   }
 }

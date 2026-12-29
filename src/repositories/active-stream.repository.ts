@@ -32,6 +32,18 @@ export class ActiveStreamRepository {
   }
 
   /**
+   * 記録されている配信IDを取得
+   */
+  static async getStreamId(kv: KVNamespace, broadcasterId: string): Promise<string | null> {
+    try {
+      return await kv.get(`${this.KEY_PREFIX}:${broadcasterId}`);
+    } catch (error) {
+      console.error("Error getting active stream:", error);
+      return null;
+    }
+  }
+
+  /**
    * 配信終了時にストリームを削除
    */
   static async deleteActive(kv: KVNamespace, broadcasterId: string): Promise<boolean> {

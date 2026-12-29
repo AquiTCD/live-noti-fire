@@ -62,4 +62,10 @@ describe("buildStreamEmbed", () => {
 
     expect(gameField?.value).toBe("未設定");
   });
+
+  it("omits the image when there is no thumbnail", () => {
+    const embed = buildStreamEmbed({ ...baseStreamInfo, thumbnail_url: undefined }, streamUrl);
+
+    expect(embed.image).toBeUndefined();
+  });
 });

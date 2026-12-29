@@ -4,7 +4,7 @@ interface StreamInfo {
   user_name: string;
   title: string;
   game_name: string;
-  thumbnail_url: string;
+  thumbnail_url?: string;
   tags: string[];
 }
 
@@ -46,8 +46,6 @@ export function buildStreamEmbed(streamInfo: StreamInfo, streamUrl: string): Dis
         inline: true
       }
     ],
-    image: {
-      url: streamInfo.thumbnail_url
-    }
+    ...(streamInfo.thumbnail_url ? { image: { url: streamInfo.thumbnail_url } } : {})
   };
 }

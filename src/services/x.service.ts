@@ -10,9 +10,16 @@ export class XService {
 
       let text = `${prefix}\n${title}`;
       if (gameName && gameName !== "未設定") {
-        // ハッシュタグにするためスペースを除去
-        const hashtag = gameName.replace(/\s+/g, "");
-        text += `\n#${hashtag}`;
+        // 空白や記号があるとハッシュタグが途切れるため除去（\p{M} は結合文字の濁点など）
+        // X は Ⅶ などの数字を受け付けないので、NFKC で通常の文字に変換する
+        const hashtag = gameName
+          .replace(/[^\p{L}\p{M}\p{N}_]/gu, "") // 先に除去しないと ™ が "TM" になる
+          .normalize("NFKC")
+          .replace(/[^\p{L}\p{M}\p{Nd}_]/gu, "");
+        // 数字だけのハッシュタグはリンクにならない
+        if (/\p{L}/u.test(hashtag)) {
+          text += `\n#${hashtag}`;
+        }
       }
       text += `\n\n${url}`;
 

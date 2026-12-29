@@ -13,6 +13,15 @@ interface TwitchStreamResponse {
   data: TwitchStreamInfo[];
 }
 
+interface TwitchChannelResponse {
+  data: Array<{
+    broadcaster_name: string;
+    game_name: string;
+    title: string;
+    tags: string[];
+  }>;
+}
+
 interface TwitchUserResponse {
   data: Array<{
     id: string;
@@ -38,6 +47,10 @@ export class TwitchService {
   private static readonly TWITCH_API_URL = "https://api.twitch.tv/helix";
   private static readonly TWITCH_AUTH_URL = "https://id.twitch.tv/oauth2/token";
   private static readonly EVENTSUB_URL = `${this.TWITCH_API_URL}/eventsub/subscriptions`;
+
+  // stream.online の直後は /streams に配信が反映されていないことがある。
+  // waitUntil はレスポンス後約30秒で打ち切られるため、合計はそれより短くする。
+  private static readonly STREAM_RETRY_DELAYS_MS = [3000, 6000, 12000];
 
   private static accessToken: string | null = null;
   private static tokenExpiry: number | null = null;
@@ -180,6 +193,69 @@ export class TwitchService {
       };
     } catch (error) {
       console.error("Error getting stream info:", error);
+      return null;
+    }
+  }
+
+  /**
+   * 配信がAPIに反映されるまで、間隔をあけてストリーム情報を取得する
+   */
+  static async getStreamInfoWithRetry(env: Env, broadcasterId: string): Promise<TwitchStreamInfo | null> {
+    for (let attempt = 1; ; attempt++) {
+      const streamInfo = await this.getStreamInfo(env, broadcasterId);
+      if (streamInfo) {
+        console.log(`Got stream info for broadcaster ${broadcasterId} on attempt ${attempt}`);
+        return streamInfo;
+      }
+
+      const delay = this.STREAM_RETRY_DELAYS_MS[attempt - 1];
+      if (delay === undefined) {
+        console.warn(`No stream info for broadcaster ${broadcasterId} after ${attempt} attempts`);
+        return null;
+      }
+
+      await this.sleep(delay);
+    }
+  }
+
+  static sleep(ms: number): Promise<void> {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  /**
+   * チャンネル情報を取得（配信中でなくても取得できる。サムネイルは無い）
+   */
+  static async getChannelInfo(env: Env, broadcasterId: string) {
+    try {
+      const token = await this.getAccessToken(env);
+      const response = await fetch(
+        `${this.TWITCH_API_URL}/channels?broadcaster_id=${broadcasterId}`,
+        {
+          headers: {
+            "Client-ID": env.TWITCH_CLIENT_ID,
+            "Authorization": `Bearer ${token}`,
+          },
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error(`Failed to get channel info: ${response.statusText}`);
+      }
+
+      const data = await response.json() as TwitchChannelResponse;
+      const channel = data.data?.[0];
+      if (!channel) {
+        return null;
+      }
+
+      return {
+        user_name: channel.broadcaster_name,
+        title: channel.title,
+        game_name: channel.game_name,
+        tags: channel.tags,
+      };
+    } catch (error) {
+      console.error("Error getting channel info:", error);
       return null;
     }
   }

@@ -14,9 +14,9 @@ Twitch の配信開始（`stream.online`）イベントを検知し、連携さ�
 - **Webhook Endpoint**: `/twitch/webhooks`
 - **Logic Flow**:
     1. Webhook 検証
-    2. 配信情報の取得（Twitch Helix API）
-    3. `ActiveStreamRepository` で重複確認
-    4. `UserRepository` で配信者のギルドリスト取得
+    2. `UserRepository` で配信者のギルドリスト取得
+    3. `ActiveStreamRepository` で重複確認と記録を行い、Twitch に `200` を返す（以降は `waitUntil` で実行）
+    4. 配信情報の取得（`/helix/streams`）。空の場合は 3 秒・6 秒・12 秒あけて再取得し、それでも空なら `/helix/channels` で代替する（サムネイルなし）
     5. 各ギルドの設定（`GuildRepository`）に従い、Discord Embed を作成・送信
     6. `NotificationRepository` にメッセージ ID を保存（終了イベント用）
 - **Storage (Deno KV)**:
